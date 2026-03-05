@@ -10,7 +10,7 @@ r$layer <- NULL
 r$workspace <- NULL
 
 # ----------------------------
-# CONFIG
+# CONFIG ####
 # ----------------------------
 geoserver_url <- "http://localhost:8080/geoserver"
 r$workspace <- "MapUploader_test"
@@ -23,7 +23,7 @@ options(shiny.maxRequestSize = 100 * 1024^2)
 
 
 # ----------------------------
-# UI
+# UI ----
 # ----------------------------
 ui <- fluidPage(
   tags$head(
@@ -115,7 +115,12 @@ ui <- fluidPage(
         text-align:center;
     "
       ),
-      fileInput("geotiff", NULL, accept = c(".tif", ".tiff"), buttonLabel = "Browse & Upload"),
+      fileInput(
+        "geotiff", 
+        NULL, 
+        accept = c(".tif", ".tiff"), 
+        buttonLabel = "Browse & Upload"
+      ),
       textOutput("status")
   ),
   
@@ -221,9 +226,12 @@ server <- function(input, output, session) {
           srs = "EPSG:3857"
         ),
         attribution = "GeoServer TWMS"
-      )%>%
-      fitBounds(lng1 = ext$xmin, lat1 = ext$ymin, lng2 = ext$xmax, lat2 = ext$ymax)
-    
+      ) %>%
+      fitBounds(
+        lng1 = ext$xmin, lat1 = ext$ymin,
+        lng2 = ext$xmax, lat2 = ext$ymax
+      )
+
     output$status <- renderText("✅ Reprojected, published & tiled")
   })
   
