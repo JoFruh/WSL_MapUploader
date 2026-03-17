@@ -3,6 +3,7 @@ library(leaflet)
 library(httr)
 library(xml2)
 library(terra)
+library(shinyjs)
 
 # Variables
 r <- reactiveValues()
@@ -21,11 +22,103 @@ target_crs <- "EPSG:3857"
 options(shiny.maxRequestSize = 100 * 1024^2)
 
 
+# ----------------------------
+# AUTHENTICATION ####
+# ----------------------------
+LDAP_HOST          <- "ldaps://dcda1.wsl.ch"
+LDAP_BASE_DN       <- "dc=wsl,dc=ch"
+LDAP_BIND_TEMPLATE <- "%s@wsl.ch"
+LDAP_GROUP_DN      <- "CN=Biodiversität u Naturschutzbiologie,OU=Hierarchy,OU=Groups,DC=wsl,DC=ch"
+
+ldap_bind <- function(username, password) {
+
+  if (!nchar(trimws(username)) || !nchar(password))
+    return(list(ok = FALSE, error = "Please enter your username and password."))
+
+  if (grepl("[;|&`$<>'\"\\\\]", username))
+    return(list(ok = FALSE, error = "Username contains invalid characters."))
+
+  bind_dn <- sprintf(LDAP_BIND_TEMPLATE, username)
+
+  pwfile <- tempfile()
+  on.exit(unlink(pwfile), add = TRUE)
+  f <- file(pwfile, "wb")
+  writeChar(password, f, eos = NULL)
+  close(f)
+  Sys.chmod(pwfile, "0600")
+
+  # Step 1: Verify credentials
+  auth_cmd <- sprintf(
+    " -x -H '%s' -D '%s' -y '%s' -b '%s' -s base '(objectClass=*)' dn 2>&1",
+    LDAP_HOST, bind_dn, pwfile, LDAP_BASE_DN
+  )
+  auth_output   <- system(auth_cmd, intern = TRUE)
+  auth_exitcode <- attr(auth_output, "status")
+  if (is.null(auth_exitcode)) auth_exitcode <- 0L
+
+  if (auth_exitcode != 0L) {
+    collapsed <- paste(auth_output, collapse = " ")
+    msg <- if (grepl("49|Invalid credentials", collapsed)) {
+      "Incorrect username or password."
+    } else if (grepl("Can't contact|Connect error", collapsed)) {
+      "Cannot reach the LDAP server. Contact IT."
+    } else {
+      "Authentication failed. Please try again."
+    }
+    return(list(ok = FALSE, error = msg))
+  }
+
+  # Step 2: Fetch user attributes
+  info_cmd <- sprintf(
+    " -x -H '%s' -D '%s' -y '%s' -b '%s' '(sAMAccountName=%s)' mail displayName department 2>&1",
+    LDAP_HOST, bind_dn, pwfile, LDAP_BASE_DN, username
+  )
+  info_output <- system(info_cmd, intern = TRUE)
+
+  parse_ldap <- function(lines) {
+    pairs <- grep("^[a-zA-Z]+: ", lines, value = TRUE)
+    result <- list()
+    for (p in pairs) {
+      parts <- strsplit(p, ": ", fixed = TRUE)[[1]]
+      if (length(parts) >= 2) result[[parts[1]]] <- paste(parts[-1], collapse = ": ")
+    }
+    result
+  }
+
+  user_info  <- parse_ldap(info_output)
+  user_email <- user_info[["mail"]]
+
+  if (is.null(user_email) || !nchar(user_email))
+    return(list(ok = FALSE, error = "Could not retrieve your email address from the directory."))
+
+  # Step 3: Check group membership recursively
+  group_cmd <- sprintf(
+    " -x -H '%s' -D '%s' -y '%s' -b '%s' '(&(objectClass=user)(memberOf:1.2.840.113556.1.4.1941:=%s))' mail 2>&1",
+    LDAP_HOST, bind_dn, pwfile, LDAP_BASE_DN, LDAP_GROUP_DN
+  )
+  group_output <- system(group_cmd, intern = TRUE)
+  group_emails <- gsub("^mail: ", "", grep("^mail: ", group_output, value = TRUE))
+
+  if (!user_email %in% group_emails)
+    return(list(ok = FALSE, error = "Your account is not authorised to access this application."))
+
+  list(
+    ok          = TRUE,
+    error       = NULL,
+    username    = username,
+    email       = user_email,
+    displayname = user_info[["displayName"]],
+    department  = user_info[["department"]]
+  )
+}
+
+
 
 # ----------------------------
 # UI ----
 # ----------------------------
 ui <- fluidPage(
+  useShinyjs(),
   tags$head(
     tags$style(HTML("
       /* Fullscreen map */
@@ -132,7 +225,37 @@ ui <- fluidPage(
 # SERVER
 # ----------------------------
 server <- function(input, output, session) {
-  
+
+  # AUTHENTICATION ####
+  auth <- reactiveValues(logged_in = FALSE, username = NULL)
+
+  showModal(modalDialog(
+    title = "Sign in",
+    textInput("inp_user", "Username"),
+    passwordInput("inp_pass", "Password"),
+    uiOutput("login_error"),
+    footer = tagList(
+      actionButton("do_login", "Sign in", class = "btn-primary")
+    ),
+    easyClose = FALSE
+  ))
+
+  observeEvent(input$do_login, {
+    result <- ldap_bind(
+      username = trimws(input$inp_user),
+      password = input$inp_pass
+    )
+    if (result$ok) {
+      auth$logged_in <- TRUE
+      auth$username  <- trimws(input$inp_user)
+      removeModal()
+    } else {
+      output$login_error <- renderUI(
+        div(style = "color:red; margin-top:8px;", result$error)
+      )
+    }
+  })
+
   output$map <- renderLeaflet({
     leaflet() %>%
       addProviderTiles("OpenStreetMap") %>%
